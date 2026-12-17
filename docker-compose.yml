@@ -1,0 +1,202 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    environment:
+      APP_NAME: ${APP_NAME:-PQC Guard}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_USER: ${POSTGRES_USER:-pqc_guard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-pqc_guard}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      CSRF_SECRET_KEY: ${CSRF_SECRET_KEY:-}
+      OWNERSHIP_VERIFICATION_KEY: ${OWNERSHIP_VERIFICATION_KEY:-}
+      JWT_ISSUER: ${JWT_ISSUER:-pqc-guard}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-pqc-guard-api}
+      ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-900}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      HTTPS_REQUIRED: ${HTTPS_REQUIRED:-false}
+      TRUSTED_ORIGINS: "${TRUSTED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080}"
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.30.0.10/32}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-5}
+      REGISTRATION_RATE_LIMIT: ${REGISTRATION_RATE_LIMIT:-3}
+      OWNERSHIP_VERIFICATION_RATE_LIMIT: ${OWNERSHIP_VERIFICATION_RATE_LIMIT:-5}
+      ASSESSMENT_RATE_LIMIT: ${ASSESSMENT_RATE_LIMIT:-5}
+      LOCAL_LAB_ASSESSMENT_RATE_LIMIT: ${LOCAL_LAB_ASSESSMENT_RATE_LIMIT:-3}
+      LOCAL_LAB_NETWORK_SUBNET: ${LOCAL_LAB_NETWORK_SUBNET:-172.29.0.0/24}
+      LOCAL_LAB_JUICE_SHOP_ADDRESS: ${LOCAL_LAB_JUICE_SHOP_ADDRESS:-172.29.0.10}
+      LOCAL_LAB_TIMEOUT_SECONDS: ${LOCAL_LAB_TIMEOUT_SECONDS:-5}
+      LOCAL_LAB_MAX_RESPONSE_HEADER_BYTES: ${LOCAL_LAB_MAX_RESPONSE_HEADER_BYTES:-65536}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - app-network
+      - proxy-network
+      - local-lab-network
+    restart: unless-stopped
+
+  assessment-worker:
+    build:
+      context: ./backend
+    command: ["python", "-m", "app.workers.assessment_worker"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pqc_guard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-pqc_guard}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      ASSESSMENT_WORKER_POLL_INTERVAL_SECONDS: ${ASSESSMENT_WORKER_POLL_INTERVAL_SECONDS:-1.0}
+      ASSESSMENT_WORKER_LEASE_DURATION_SECONDS: ${ASSESSMENT_WORKER_LEASE_DURATION_SECONDS:-90}
+      ASSESSMENT_WORKER_HEARTBEAT_INTERVAL_SECONDS: ${ASSESSMENT_WORKER_HEARTBEAT_INTERVAL_SECONDS:-20}
+      ASSESSMENT_WORKER_MAX_ATTEMPTS: ${ASSESSMENT_WORKER_MAX_ATTEMPTS:-4}
+      ASSESSMENT_WORKER_RETRY_BASE_SECONDS: ${ASSESSMENT_WORKER_RETRY_BASE_SECONDS:-5.0}
+      ASSESSMENT_WORKER_RETRY_MAX_SECONDS: ${ASSESSMENT_WORKER_RETRY_MAX_SECONDS:-300.0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  digital-twin-benchmark-supervisor:
+    profiles:
+      - benchmarking
+    build:
+      context: .
+      dockerfile: infrastructure/digital-twin-executor/supervisor.Dockerfile
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pqc_guard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-pqc_guard}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      DIGITAL_TWIN_BENCHMARK_POLL_INTERVAL_SECONDS: ${DIGITAL_TWIN_BENCHMARK_POLL_INTERVAL_SECONDS:-1}
+      DIGITAL_TWIN_BENCHMARK_LEASE_SECONDS: ${DIGITAL_TWIN_BENCHMARK_LEASE_SECONDS:-90}
+      DIGITAL_TWIN_BENCHMARK_MAX_ATTEMPTS: ${DIGITAL_TWIN_BENCHMARK_MAX_ATTEMPTS:-3}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    group_add:
+      - "${DOCKER_SOCKET_GID:-0}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - app-network
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 1.0
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - proxy-network
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pqc_guard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-pqc_guard}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - target: 80
+        published: "${NGINX_PORT:-8080}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      proxy-network:
+        ipv4_address: ${NGINX_PROXY_IPV4_ADDRESS:-172.30.0.10}
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+
+networks:
+  app-network:
+    driver: bridge
+  proxy-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${PROXY_NETWORK_SUBNET:-172.30.0.0/24}
+  local-lab-network:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${LOCAL_LAB_NETWORK_SUBNET:-172.29.0.0/24}
